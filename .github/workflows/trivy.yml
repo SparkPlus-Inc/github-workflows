@@ -11,7 +11,8 @@ name: "🛡️ Trivy スキャン"
 #     列挙された image だけを context / target / build-args 指定付きでビルド → スキャンする
 #   - マニフェストが無ければ Dockerfile / Dockerfile.* / *.Dockerfile を自動検出し、Dockerfile の
 #     あるディレクトリを build context としてビルド → スキャンする（複数あれば matrix で並列）
-#   - PR では、Dockerfile か build context の下（context が "." なら repo 全体）を変えた image だけを組む。
+#   - PR では、Dockerfile・その横の <Dockerfile>.dockerignore・build context の下（context が "." なら repo 全体）の
+#     どれかを変えた image だけを組む（build が読むのはこれだけ。context の外への symlink は build が辿らない）。
 #     マニフェストと Trivy の設定・抑制のファイル（.trivyignore / .trivyignore.yaml / trivy.yaml）を変えた PR は全部を組む
 #   - スキャン対象が 0 件（Dockerfile 無し / images: [] で opt-out / PR で image を変えていない）なら scan-image job を skip し、
 #     run 全体は success になる（ルールセットが ~ALL 適用のため、対象外 repo でも合格できる必要がある）
@@ -218,7 +219,7 @@ jobs:
             def norm: ltrimstr("./") | rtrimstr("/");
             map(. as $i | ($i.context | norm) as $ctx | ($i.dockerfile | norm) as $df | select(
               $ctx == "." or $ctx == "" or
-              ($changed | any(.[]; . == $df or startswith($ctx + "/")))
+              ($changed | any(.[]; . == $df or . == ($df + ".dockerignore") or startswith($ctx + "/")))
             ))' <<<"${IMAGES}")
           echo "images=${images}" >> "$GITHUB_OUTPUT"
           echo "スキャン対象（PR で変えた image）: ${images}"
