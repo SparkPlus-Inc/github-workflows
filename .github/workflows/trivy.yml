@@ -11,7 +11,10 @@ name: "🛡️ Trivy スキャン"
 #     列挙された image だけを context / target / build-args 指定付きでビルド → スキャンする
 #   - マニフェストが無ければ Dockerfile / Dockerfile.* / *.Dockerfile を自動検出し、Dockerfile の
 #     あるディレクトリを build context としてビルド → スキャンする（複数あれば matrix で並列）
-#   - スキャン対象が 0 件（Dockerfile 無し / images: [] で opt-out）なら scan-image job を skip し、
+#   - PR では、Dockerfile・その横の <Dockerfile>.dockerignore・build context の下（context が "." なら repo 全体）の
+#     どれかを変えた image だけを組む（build が読むのはこれだけ。context の外への symlink は build が辿らない）。
+#     マニフェストと Trivy の設定・抑制のファイル（.trivyignore / .trivyignore.yaml / trivy.yaml）を変えた PR は全部を組む
+#   - スキャン対象が 0 件（Dockerfile 無し / images: [] で opt-out / PR で image を変えていない）なら scan-image job を skip し、
 #     run 全体は success になる（ルールセットが ~ALL 適用のため、対象外 repo でも合格できる必要がある）
 #
 # マニフェスト（.github/trivy-image.yml）のスキーマ。自動検出では正しくビルドできない repo
@@ -117,11 +120,12 @@ jobs:
     permissions:
       contents: read
     outputs:
-      images: ${{ steps.detect.outputs.images }}
+      images: ${{ steps.changed.outputs.images }}
     steps:
       - name: "Checkout"
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
+          fetch-depth: 0  # PR の base..head の変更を git で辿るため全履歴が必要
           persist-credentials: false
 
       - name: "マニフェスト or 自動検出でスキャン対象を決定"
@@ -178,7 +182,47 @@ jobs:
           fi
 
           echo "images=${images}" >> "$GITHUB_OUTPUT"
-          echo "スキャン対象: ${images}"
+          echo "スキャン対象（変更で絞る前）: ${images}"
+
+      # 必須ワークフローは on: の paths が無視されるため、変更の判定はここで行う。
+      # PR でないとき（workflow_call の caller が PR 以外で呼んだとき）は絞らずに全部を組む
+      - name: "PR で変えた image に絞る"
+        id: changed
+        shell: bash
+        env:
+          IMAGES: ${{ steps.detect.outputs.images }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${BASE_SHA}" ] || [ -z "${HEAD_SHA}" ]; then
+            echo "PR の base / head が無いため、全部の image を組む"
+            echo "images=${IMAGES}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! diff_names=$(git diff --name-only -z "${BASE_SHA}...${HEAD_SHA}" | tr '\0' '\n'); then
+            echo "::warning::PR の変更を git で辿れなかったため、全部の image を組む"
+            echo "images=${IMAGES}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(jq --raw-input --slurp --compact-output 'split("\n") | map(select(. != ""))' <<<"${diff_names}")
+
+          if jq -e 'any(.[]; test("^(\\.github/trivy-image\\.ya?ml|\\.trivyignore(\\.yaml)?|trivy\\.yaml)$"))' <<<"${changed}" >/dev/null; then
+            echo "マニフェストか Trivy の設定・抑制を変えたため、全部の image を組む"
+            echo "images=${IMAGES}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          images=$(jq --compact-output --argjson changed "${changed}" '
+            def norm: ltrimstr("./") | rtrimstr("/");
+            map(. as $i | ($i.context | norm) as $ctx | ($i.dockerfile | norm) as $df | select(
+              $ctx == "." or $ctx == "" or
+              ($changed | any(.[]; . == $df or . == ($df + ".dockerignore") or startswith($ctx + "/")))
+            ))' <<<"${IMAGES}")
+          echo "images=${images}" >> "$GITHUB_OUTPUT"
+          echo "スキャン対象（PR で変えた image）: ${images}"
 
   scan-image:
     name: "イメージをスキャン (${{ matrix.label }})"
@@ -215,10 +259,8 @@ jobs:
           load: true  # スキャン用に docker daemon へ読み込む
           tags: localbuild/trivy-scan:latest
           provenance: false  # attestation 付き OCI image は load できないため無効化
-          # PR ごとの再ビルドを軽くする。GHA cache は対象 repo 単位のため repo 間で衝突せず、
-          # scope で同一 repo 内の Dockerfile / target 単位にも分離する
-          cache-from: type=gha,scope=trivy-image-${{ matrix.suffix }}
-          cache-to: type=gha,mode=max,scope=trivy-image-${{ matrix.suffix }}
+          # build cache は使わない。この workflow は PR でしか走らないので、書いた cache は PR の ref に付いて
+          # その PR の後の run しか読めず、対象 repo の Actions cache の上限（10 GB）を埋めて repo 側の cache を追い出す
 
       - name: "Trivy image スキャン"
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
